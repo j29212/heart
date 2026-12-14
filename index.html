@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#05040c">
+<meta name="format-detection" content="telephone=no">
+<title>跨年点阵爱心</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #05040c; overflow: hidden; }
+  #stage { display: block; width: 100vw; height: 100vh; background: #05040c; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+(function () {
+  "use strict";
+
+  /* ------------------------------------------------------------ 常量 */
+  var BG = "#05040c";
+  var RAIN_COLORS = [[178, 158, 255], [236, 156, 224], [255, 132, 196], [214, 196, 255]];
+  var HEART_PINK = [255, 60, 170];
+  var HEART_WHITE = [250, 250, 255];
+  var GRAIN = "LLUUVVEEODOUVLELODEDUVVLOEULVDEO";
+
+  var PHASES = [
+    ["_heart_", 1.0],
+    ["2026落幕", 1.2],
+    ["2027登场", 1.2],
+    ["3", 0.7], ["2", 0.7], ["1", 0.7],
+    ["2026落幕", 1.0],
+    ["2027登场", 1.0],
+    ["愿我们", 1.2],
+    ["新的一年", 1.2],
+    ["好运+n", 1.2],
+    ["健康+n", 1.2],
+    ["财富+n", 1.2],
+    ["烦恼清零", 1.2],
+    ["慢慢发光", 1.2],
+    ["凡是过往", 1.2],
+    ["皆为序章", 1.2],
+    ["_final_", 4.0]
+  ];
+
+  var FPS = 60;
+  var TRANSITION_TIME = 0.5;
+  var TRAIL = 16;
+  var FONT_STACK = '"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","Source Han Sans SC",sans-serif';
+
+  /* ------------------------------------------------------------ 运行期状态 */
+  var cvs = document.getElementById("stage");
+  var ctx = cvs.getContext("2d");
+  var W = 0, H = 0, UNIT = 0, DPR = 1;
+  var vignette = null, floorCanvas = null;
+  var rain = [], trailCache = {}, textCache = {};
+  var transitionParticles = [], ambientParticles = [], dust = [];
+  var frame = 0;
+
+  function rgba(c, a) { return "rgba(" + c[0] + "," + c[1] + "," + c[2] + "," + a + ")"; }
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+  function fontStr(size) { return size + "px " + FONT_STACK; }
+  function makeCanvas(w, h) {
+    var c = document.createElement("canvas");
+    c.width = Math.max(1, Math.ceil(w));
+    c.height = Math.max(1, Math.ceil(h));
+    return c;
+  }
+
+  var M32 = 0xFFFFFFFFn;
+  function prand(a, b, c) {
+    var v = (BigInt(a) * 73856093n) ^ (BigInt(b) * 19349663n) ^ (BigInt(c) * 83492791n);
+    v = ((v ^ (v >> 13n)) * 1274126177n) & M32;
+    return Number((v ^ (v >> 16n)) & M32) / 4294967295;
+  }
+
+  /* ------------------------------------------------------------ 心形曲线 */
+  var POLY = [];
+  (function () {
+    for (var i = 0; i <= 360; i++) {
+      var t = 2 * Math.PI * i / 360;
+      var st = Math.sin(t);
+      POLY.push([st * st * st,
+        (13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t)) / 17]);
+    }
+  })();
+
+  var HEART_SPECK = [];
+  (function () {
+    for (var i = 0; i < 360; i++) {
+      HEART_SPECK.push([i, rnd(0.85, 1.05), rnd(-0.035, 0.035),
+        prand(i, 17, 19) * 2 - 1, prand(i, 23, 29) * 2 - 1]);
+    }
+  })();
+
+  /* ------------------------------------------------------------ 场景构建 */
+  function buildVignette() {
+    var c = makeCanvas(W * DPR, H * DPR), g = c.getContext("2d");
+    g.scale(DPR, DPR);
+    var small = Math.min(W, H);
+    // 径向渐变模拟四周压暗（不能像 pygame 那样逐圈画，否则 alpha 会叠加成一团黑）
+    var grad = g.createRadialGradient(W / 2, H / 2, small * 0.4, W / 2, H / 2, small * 0.8);
+    grad.addColorStop(0, "rgba(0,0,0,0)");
+    grad.addColorStop(0.55, "rgba(0,0,0," + (18 / 255) + ")");
+    grad.addColorStop(1, "rgba(0,0,0," + (40 / 255) + ")");
+    g.fillStyle = grad;
+    g.fillRect(0, 0, W, H);
+    return c;
+  }
+
+  function buildFloor() {
+    var c = makeCanvas(W * DPR, H * DPR), g = c.getContext("2d");
+    g.scale(DPR, DPR);
+    var horizon = H * 0.64;
+    var rows = 15;
+    var dot = Math.max(2, Math.floor(UNIT / 220));
+    for (var i = 0; i < rows; i++) {
+      var z = (i + 1) / rows;
+      var y = horizon + (H - horizon) * Math.pow(z, 1.7);
+      var alpha = Math.floor(24 * (1 - z));
+      if (alpha <= 3) continue;
+      var spacing = 26 + z * 90;
+      g.fillStyle = "rgba(210,190,255," + (alpha / 255) + ")";
+      var x = -spacing;
+      while (x < W + spacing) {
+        g.fillRect(x, y, dot, dot);
+        x += spacing;
+      }
+    }
+    var vpX = W / 2, vpY = horizon;
+    for (var k = -11; k <= 11; k++) {
+      var xBottom = vpX + k * (W / 12);
+      for (var j = 2; j < rows; j++) {
+        var z2 = j / rows;
+        var xx = vpX + (xBottom - vpX) * z2;
+        var yy = vpY + (H - vpY) * Math.pow(z2, 1.7);
+        g.fillStyle = "rgba(210,190,255," + (Math.floor(14 * (1 - z2)) / 255) + ")";
+        g.fillRect(xx, yy, dot, dot);
+      }
+    }
+    return c;
+  }
+
+  function buildRain() {
+    rain = [];
+    var colGap = Math.max(5, Math.floor(W / 240));
+    for (var x = 0, ci = 0; x < W; x += colGap, ci++) {
+      for (var layer = 0; layer < 2; layer++) {
+        rain.push({
+          ci: ci,
+          x: x + layer * Math.floor(colGap / 2) + Math.round(rnd(-1, 1)),
+          y: rnd(0, H),
+          speed: rnd(130, 250),
+          color: RAIN_COLORS[Math.floor(Math.random() * RAIN_COLORS.length)],
+          ch: GRAIN.charAt(Math.floor(Math.random() * GRAIN.length))
+        });
+      }
+    }
+  }
+
+  function layout() {
+    DPR = Math.min(window.devicePixelRatio || 1, 3);
+    W = Math.max(1, Math.round(window.innerWidth));
+    H = Math.max(1, Math.round(window.innerHeight));
+    cvs.width = Math.round(W * DPR);
+    cvs.height = Math.round(H * DPR);
+    cvs.style.width = W + "px";
+    cvs.style.height = H + "px";
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    UNIT = Math.min(W, H);
+    buildRain();
+    vignette = buildVignette();
+    floorCanvas = buildFloor();
+    trailCache = {};
+  }
+
+  /* ------------------------------------------------------------ 字符雨 */
+  function rainFontSize() { return Math.max(7, Math.round(UNIT / 120)); }
+
+  function getTrail(ch, color) {
+    var key = ch + "|" + color[0] + "," + color[1] + "," + color[2];
+    if (trailCache[key]) return trailCache[key];
+    var fsize = rainFontSize();
+    var charH = fsize + 1;
+    ctx.font = fontStr(fsize);
+    var gw = Math.max(2, Math.ceil(ctx.measureText(ch).width));
+    var c = makeCanvas((gw + 2) * DPR, TRAIL * charH * DPR);
+    var g = c.getContext("2d");
+    g.scale(DPR, DPR);
+    g.font = fontStr(fsize);
+    g.textBaseline = "top";
+    for (var k = 0; k < TRAIL; k++) {
+      var alpha = (k === 0) ? 210 : Math.max(13, 70 - (k - 1) * 4);
+      g.fillStyle = rgba(color, alpha / 255);
+      var row = TRAIL - 1 - k;
+      g.fillText(ch, 1, row * charH);
+    }
+    var obj = { c: c, w: gw + 2, h: TRAIL * charH };
+    trailCache[key] = obj;
+    return obj;
+  }
+
+  function drawRain(dt, tick) {
+    var fsize = rainFontSize();
+    var charH = fsize + 1;
+    var bucket = Math.floor(tick / 10);
+    for (var i = 0; i < rain.length; i++) {
+      var c = rain[i];
+      c.y += c.speed * dt;
+      if (c.y - TRAIL * charH > H) {
+        c.y = rnd(-TRAIL * charH, -10);
+        c.speed = rnd(130, 250);
+        c.ch = GRAIN.charAt(Math.floor(prand(c.ci, bucket, 3) * GRAIN.length));
+      }
+      var tr = getTrail(c.ch, c.color);
+      ctx.drawImage(tr.c, c.x, Math.round(c.y - TRAIL * charH), tr.w, tr.h);
+    }
+  }
+
+  /* ------------------------------------------------------------ 心形 */
+  function drawHeart(cx, cy, heartH, color, innerFill, enter) {
+    var hh = heartH * (0.78 + 0.22 * enter);
+    var sx = hh * 0.95 / 32;
+    var sy = hh / 34;
+
+    ctx.beginPath();
+    for (var i = 0; i < POLY.length; i++) {
+      var nx = POLY[i][0], ny = POLY[i][1];
+      var px = cx + nx * 16 * sx, py = cy - ny * 17 * sy;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = rgba(color, (190 * enter) / 255);
+    ctx.stroke();
+
+    var flow = Math.floor(frame / FPS * 12) % 360;
+    for (var s = 0; s < HEART_SPECK.length; s += 3) {
+      var sp = HEART_SPECK[s];
+      var idx = sp[0], rk = sp[1], wob = sp[2], sdx = sp[3], sdy = sp[4];
+      var p = POLY[(idx + flow) % 360];
+      var tx = cx + (p[0] + wob) * 16 * sx;
+      var ty = cy - (p[1] + wob) * 17 * sy;
+      var qx = tx + sdx * (1 - enter) * W * 0.10;
+      var qy = ty + sdy * (1 - enter) * H * 0.08;
+
+      var pc = (idx % 11 === 0) ? HEART_WHITE : color;
+      var r = Math.max(1, Math.floor(hh / 75 * rk));
+      ctx.beginPath();
+      ctx.arc(qx, qy, r, 0, Math.PI * 2);
+      ctx.fillStyle = rgba(pc, (240 * enter) / 255);
+      ctx.fill();
+    }
+
+    if (innerFill && enter > 0.2) {
+      var smallH = hh * 0.42;
+      var rr = Math.max(1, Math.floor(hh / 90));
+      ctx.fillStyle = rgba(HEART_WHITE, (235 * enter) / 255);
+      for (var m = 0; m < POLY.length; m += 3) {
+        ctx.beginPath();
+        ctx.arc(cx + POLY[m][0] * smallH * 0.45, cy - POLY[m][1] * smallH * 0.45, rr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------ 文字点阵 */
+  function phaseText(text) {
+    if (textCache[text]) return textCache[text];
+    var targetH = Math.floor(H * 0.28), targetW = W * 0.88;
+    var size = targetH;
+    ctx.font = fontStr(size);
+    var m = ctx.measureText(text);
+    if (m.width > targetW && m.width > 0) {
+      size = Math.max(10, Math.floor(size * targetW / m.width));
+      ctx.font = fontStr(size);
+      m = ctx.measureText(text);
+    }
+    var asc = Math.ceil(m.actualBoundingBoxAscent || size * 0.8);
+    var desc = Math.ceil(m.actualBoundingBoxDescent || size * 0.15);
+    var textW = Math.ceil(m.width);
+    var pad = 2;
+    var sw = Math.max(2, textW + pad * 2);
+    var sh = Math.max(2, asc + desc + pad * 2);
+    var surf = makeCanvas(sw, sh), sg = surf.getContext("2d");
+    sg.font = fontStr(size);
+    sg.textBaseline = "alphabetic";
+    sg.fillStyle = "#fff";
+    sg.fillText(text, pad, pad + asc);
+
+    var gap = Math.max(4, Math.floor(size * 0.06));
+    var gw = Math.max(1, Math.floor(sw / gap));
+    var gh = Math.max(1, Math.floor(sh / gap));
+    var small = makeCanvas(gw, gh), sm = small.getContext("2d");
+    sm.imageSmoothingEnabled = true;
+    sm.imageSmoothingQuality = "high";
+    sm.drawImage(surf, 0, 0, gw, gh);
+    var data = sm.getImageData(0, 0, gw, gh).data;
+
+    var pts = [], scatters = [], sizes = [];
+    var baseR = Math.max(1, Math.round(gap * 0.34));
+    for (var gy = 0; gy < gh; gy++) {
+      for (var gx = 0; gx < gw; gx++) {
+        if (data[(gy * gw + gx) * 4 + 3] > 45 && prand(gx, gy, 7) > 0.02) {
+          pts.push(gx * gap, gy * gap);
+          scatters.push(prand(gx, gy, 13) * 2 - 1, prand(gx, gy, 15) * 2 - 1);
+          sizes.push(Math.max(1, Math.floor(baseR * (0.9 + 0.1 * prand(gx, gy, 21)))));
+        }
+      }
+    }
+    var res = { pts: pts, scatters: scatters, sizes: sizes, w: gw * gap, h: gh * gap, gap: gap };
+    textCache[text] = res;
+    return res;
+  }
+
+  function textScreenPoints(phrase) {
+    var t = phaseText(phrase);
+    var ox = Math.floor(W / 2 - t.w / 2);
+    var oy = Math.floor(H * 0.46 - t.h / 2);
+    var out = [];
+    for (var i = 0; i < t.pts.length; i += 2) out.push([ox + t.pts[i], oy + t.pts[i + 1]]);
+    return out;
+  }
+
+  /* ------------------------------------------------------------ 粒子 */
+  function spawnTransition(phrase, hx, hy, heartH) {
+    var pts = [];
+    for (var i = 0; i < POLY.length; i += 3) {
+      pts.push([hx + POLY[i][0] * 16 * (heartH * 0.95 / 32),
+        hy - POLY[i][1] * 17 * (heartH / 34)]);
+    }
+    if (phrase !== "_heart_" && phrase !== "_final_") pts = pts.concat(textScreenPoints(phrase));
+    for (var j = pts.length - 1; j > 0; j--) {
+      var k = Math.floor(Math.random() * (j + 1));
+      var tmp = pts[j]; pts[j] = pts[k]; pts[k] = tmp;
+    }
+    for (var n = 0; n < pts.length; n++) {
+      transitionParticles.push([pts[n][0], pts[n][1],
+        (Math.random() < 0.5 ? -1 : 1) * rnd(150, 380), rnd(-20, 20), rnd(0.35, 0.55)]);
+    }
+    for (var q = 0; q < 40; q++) {
+      transitionParticles.push([rnd(W * 0.15, W * 0.85), hy + rnd(-28, 28),
+        (Math.random() < 0.5 ? -1 : 1) * rnd(180, 420), rnd(-15, 15), rnd(0.45, 0.6)]);
+    }
+  }
+
+  function drawTransitionParticles(dt) {
+    var keep = [];
+    for (var i = 0; i < transitionParticles.length; i++) {
+      var p = transitionParticles[i];
+      p[0] += p[2] * dt; p[1] += p[3] * dt; p[4] -= dt;
+      if (p[4] > 0) {
+        ctx.beginPath();
+        ctx.arc(p[0], p[1], 1.5, 0, Math.PI * 2);
+        ctx.fillStyle = rgba(HEART_WHITE, (220 * Math.min(1, p[4] * 2)) / 255);
+        ctx.fill();
+        keep.push(p);
+      }
+    }
+    transitionParticles = keep;
+  }
+
+  function drawHeartAmbient(dt, hx, hy, heartH) {
+    if (ambientParticles.length < 30 && Math.random() < 0.5) {
+      var p = POLY[Math.floor(Math.random() * 360)];
+      ambientParticles.push([hx + p[0] * 16 * (heartH * 0.95 / 32),
+        hy - p[1] * 17 * (heartH / 34),
+        rnd(-12, 12), rnd(-22, -8), rnd(0.8, 1.4)]);
+    }
+    var keep = [];
+    for (var i = 0; i < ambientParticles.length; i++) {
+      var a = ambientParticles[i];
+      a[0] += a[2] * dt; a[1] += a[3] * dt; a[4] -= dt;
+      if (a[4] > 0) {
+        ctx.beginPath();
+        ctx.arc(a[0], a[1], 1.5, 0, Math.PI * 2);
+        ctx.fillStyle = rgba(HEART_PINK, (120 * Math.min(1, a[4])) / 255);
+        ctx.fill();
+        keep.push(a);
+      }
+    }
+    ambientParticles = keep;
+  }
+
+  function updateDrawDust(dt) {
+    if (dust.length < 70 && Math.random() < 0.5) {
+      var palette = RAIN_COLORS.concat([HEART_WHITE]);
+      dust.push([rnd(0, W), rnd(H * 0.2, H), rnd(-6, 6), rnd(-28, -10),
+        rnd(2, 4), palette[Math.floor(Math.random() * palette.length)]]);
+    }
+    var keep = [];
+    for (var i = 0; i < dust.length; i++) {
+      var p = dust[i];
+      p[0] += p[2] * dt; p[1] += p[3] * dt; p[4] -= dt;
+      if (p[4] > 0) {
+        ctx.beginPath();
+        ctx.arc(p[0], p[1], 1.5, 0, Math.PI * 2);
+        ctx.fillStyle = rgba(p[5], (55 * Math.min(1, p[4] / 2)) / 255);
+        ctx.fill();
+        keep.push(p);
+      }
+    }
+    dust = keep;
+  }
+
+  /* ------------------------------------------------------------ 主循环 */
+  var phaseIdx = 0, phaseT = 0, transition = 0, lastTs = 0;
+
+  function step(dt) {
+    var phrase = PHASES[phaseIdx][0], duration = PHASES[phaseIdx][1];
+    var hx = Math.floor(W / 2), hy = Math.floor(H * 0.46);
+
+    var pulse = 0.5 + 0.5 * Math.sin(frame * 0.08);
+    var heartH = H * 0.34 * (1 + 0.02 * Math.sin(frame * 0.08)) * (1 + 0.015 * pulse);
+
+    if (transition > 0) {
+      transition -= dt;
+      if (transition <= 0) {
+        phaseIdx = (phaseIdx + 1) % PHASES.length;
+        phrase = PHASES[phaseIdx][0];
+        transitionParticles = [];
+      }
+    } else {
+      phaseT += dt;
+      if (phaseT >= duration) {
+        spawnTransition(phrase, hx, hy, heartH);
+        transition = TRANSITION_TIME;
+        phaseT = 0;
+      }
+    }
+
+    ctx.fillStyle = BG;
+    ctx.fillRect(0, 0, W, H);
+
+    drawRain(dt, frame);
+    updateDrawDust(dt);
+
+    if (phrase === "3" || phrase === "2" || phrase === "1" || phrase === "_final_") {
+      ctx.drawImage(floorCanvas, 0, 0, W, H);
+    }
+
+    if (transition <= 0) {
+      var enter = Math.min(1, phaseT / 0.45);
+      drawHeart(hx, hy, heartH, HEART_PINK, phrase === "_final_", enter);
+
+      if (phrase !== "_heart_" && phrase !== "_final_") {
+        var t = phaseText(phrase);
+        var ox = hx - Math.floor(t.w / 2), oy = hy - Math.floor(t.h / 2);
+        var shrink = 1 - enter;
+        var skipBucket = Math.floor(frame / 6);
+        ctx.fillStyle = rgba(HEART_WHITE, 1);
+        for (var i = 0, n = 0; i < t.pts.length; i += 2, n++) {
+          if (prand(n, 9, skipBucket) > 0.985) continue;
+          var px = ox + t.pts[i] + t.scatters[i] * shrink * W * 0.12;
+          var py = oy + t.pts[i + 1] + t.scatters[i + 1] * shrink * H * 0.10;
+          ctx.beginPath();
+          ctx.arc(px, py, t.sizes[n], 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      if (enter > 0.45) drawHeartAmbient(dt, hx, hy, heartH);
+    }
+
+    drawTransitionParticles(dt);
+    ctx.drawImage(vignette, 0, 0, W, H);
+    frame++;
+  }
+
+  function loop(ts) {
+    if (!lastTs) lastTs = ts;
+    var dt = (ts - lastTs) / 1000;
+    lastTs = ts;
+    if (!(dt > 0)) dt = 1 / FPS;
+    if (dt > 0.05) dt = 0.05;
+    step(dt);
+    requestAnimationFrame(loop);
+  }
+
+  document.addEventListener("visibilitychange", function () { lastTs = 0; });
+  var resizeTimer = null;
+  window.addEventListener("resize", function () {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () { layout(); textCache = {}; }, 150);
+  });
+
+  layout();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
